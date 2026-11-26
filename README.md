@@ -38,6 +38,7 @@ One ThinkPad running Fedora Workstation, rebuilt from two Ansible playbooks and 
 | [`docs/verification.md`](docs/verification.md) | What the verify run checks, and the manual checks |
 | [`files/workstation-deploy.yml`](files/workstation-deploy.yml) | The main playbook: packages, firewall, network, USB, desktop, browser, agent |
 | [`files/workstation-baseline.yml`](files/workstation-baseline.yml) | The Fedora security baseline: PAM, banners, sysctls, module blocklist, auditd |
+| [`files/agent.conf`](files/agent.conf) | The Wazuh group config: real-time integrity watches for this laptop |
 | [`files/vars/common.yml`](files/vars/common.yml) | Settings every workstation would share: apps, Firefox policy, agent settings |
 | [`files/vars/laptop.yml`](files/vars/laptop.yml) | This laptop: feature flags, removal list, trusted Wi-Fi, tunnels |
 

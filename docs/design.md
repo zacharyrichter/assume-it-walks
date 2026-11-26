@@ -86,7 +86,9 @@ Firefox is managed by enterprise policy, not by profile settings.
 
 The laptop is a Wazuh agent in its own group. It is installed with a temporary repository for the fresh install and the repository and key are removed in the same run, with no version lock, so the agent is only ever upgraded from the manager. It shows as disconnected whenever the laptop is off, and the verify run only warns when the agent isn't connected away from home.
 
-The audit keys carry the `ws-` prefix because the fleet's Debian hosts use some of the same key names. The alert rules for the laptop match that prefix only, and they stay below the level that pages, so routine activity is recorded without waking anyone. How those rules and the paging threshold work is in [alerts-worth-a-look](https://github.com/zacharyrichter/alerts-worth-a-look).
+The audit keys carry the `ws-` prefix because the fleet's Debian hosts use some of the same key names. The alert rules for the laptop match that prefix only, and they stay below the level that pages, so routine activity is recorded without waking anyone. The rules are listed in [alerts-worth-a-look](https://github.com/zacharyrichter/alerts-worth-a-look/blob/main/docs/tuning.md#laptop-audit-keys), along with how the paging threshold works.
+
+The group's `agent.conf` ([`files/agent.conf`](../files/agent.conf)) adds real-time file-integrity watches on the files that define the laptop's security: the NetworkManager dispatcher scripts (which bring the tunnel up), the USBGuard policy, the Firefox policy, and the locked desktop settings. Two more directories hold secrets, the WireGuard connection files and the SSH directory. They are watched in real time too, with `report_changes="no"`, so a change raises an alert but the file's contents never reach the manager. Everything else under `/etc` is covered by Wazuh's default scheduled scan.
 
 ## SSH and trust
 
