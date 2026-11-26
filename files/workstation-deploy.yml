@@ -1,0 +1,1437 @@
+---
+# workstation-deploy.yml
+#
+# Builds the laptop: a Fedora Workstation that leaves the house, so it is
+# locked down on the assumption that it will be lost, stolen or used on
+# hostile Wi-Fi. The machine is named on the command line (-e machine=laptop)
+# and its choices come from vars/<machine>.yml, layered on vars/common.yml.
+# It lives on the break-glass drive, not in the fleet's ansible-playbooks
+# repo: it needs no fleet CA trust or ansible account, and runs locally
+# (hosts: localhost).
+#
+# Only ansible.builtin modules are used (no collections), so Fedora's own
+# ansible-core RPM is all that's needed. Things a builtin module can't do
+# (firewalld, NetworkManager, flatpak, systemctl mask) are plain commands
+# with explicit change detection.
+#
+# CONFIRM BEFORE THE FIRST RUN
+# ----------------------------
+# - The router has a DHCP reservation for the laptop's real Wi-Fi MAC
+#   (<real-wifi-mac> -> 10.0.10.14). The laptop stays on DHCP and gets .14
+#   from it; Wazuh enrollment and the tunnel rules expect .14.
+# - Wazuh: the "pcs" agent group exists on the manager (enrollment with an
+#   unknown group is rejected), and the router allows the WireGuard
+#   interface to reach 10.0.99.8 on TCP 1514.
+# - Run at home on the trusted Wi-Fi: enrollment uses TCP 1515, which is
+#   only open from the USER VLAN, and the printer queue needs the CUPS host.
+#
+# FULL DEPLOYMENT SEQUENCE
+# ------------------------
+# 1. Firmware and BIOS checklist, then install Fedora Workstation: default
+#    Btrfs layout, "Encrypt my data" (LUKS), user admin as administrator.
+#    Connect to the trusted Wi-Fi (if the welcome screen's Wi-Fi step fails,
+#    skip it and connect from the desktop). The profile must be named
+#    exactly "Home Wi-Fi". Leave it on DHCP: the playbook only switches it
+#    to the real MAC, so the router's reservation hands out 10.0.10.14.
+#    Don't set a static address on the laptop (static/MAC changes
+#    repeatedly dropped the link). If the MAC needs setting by hand:
+#    GNOME Settings -> Wi-Fi -> Home Wi-Fi -> Identity -> Cloned Address:
+#    Permanent.
+#
+#    Then: sudo dnf upgrade --refresh && sudo reboot
+#
+# 2. Install Ansible:
+#
+#      sudo dnf install -y ansible-core
+#
+# 3. Copy this directory (the playbook plus vars/) off the break-glass
+#    drive to ~/deploy. Fedora mounts the drive under /run/media/admin/<label>.
+#
+# 4. Decrypt the WireGuard configs into RAM only (tmpfs, never disk):
+#
+#      sudo mkdir -p /run/wgimport
+#      sudo mount -t tmpfs -o size=1m,mode=0700 tmpfs /run/wgimport
+#      age -d /run/media/admin/<label>/keys/laptop-wireguard.tar.age \
+#        | sudo tar -C /run/wgimport -xf -
+#
+#    Both configs carry a PresharedKey line per peer. The router and the VPS
+#    require it, so a backup without it imports fine but never handshakes.
+#    The verify section checks for it.
+#
+# 5. Plug in only the USB devices that should be allowed from day one
+#    (both security keys, the break-glass drives). The run pauses to show the
+#    USBGuard policy before enabling it. Then run:
+#
+#      cd ~/deploy
+#      ansible-playbook workstation-deploy.yml -e machine=laptop -K
+#
+#    It prompts for sudo, then the Wazuh enrollment password.
+#
+# 6. Discard the decrypted configs (tmpfs contents vanish on unmount):
+#
+#      sudo umount /run/wgimport && sudo rmdir /run/wgimport
+#
+# 7. Reboot (IPv6 off, Bluetooth and USBGuard settled; the first login
+#    after it also starts the file client and the dock), then:
+#
+#      ansible-playbook workstation-deploy.yml -e machine=laptop --tags verify -K
+#
+#    The file client's account sign-in stays manual (once, in its app).
+#
+# 8. SSH: restore the SSH backup set with the drive's restore script and
+#    trim ~/.ssh/config to the bastion and the VPS. The bastion is trusted
+#    by its saved fingerprint in the restored known_hosts, not by the host
+#    CA. Not part of this playbook.
+#
+# 9. Firefox: Redirector's rules aren't deployed by policy. Export them from
+#    the desktop's Redirector (settings -> Export) to the drive, then import
+#    them here (Redirector -> Import).
+#
+# 10. Allowing a USB device later:
+#
+#      sudo usbguard list-devices --blocked
+#      sudo usbguard allow-device -p <id>
+#
+- name: Deploy a Fedora workstation
+  hosts: localhost
+  connection: local
+  become: true
+
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+
+  vars_prompt:
+    - name: wazuh_registration_password
+      prompt: "Wazuh enrollment password (Enter to skip if the agent is already enrolled)"
+      private: true
+      default: ""
+
+  pre_tasks:
+    - name: A machine must be named (-e machine=<name>)
+      ansible.builtin.assert:
+        that: machine is defined and machine | length > 0
+        fail_msg: "Run with -e machine=<name>, matching a file in vars/ (e.g. laptop)."
+      tags: [always]
+
+    - name: Check the machine vars file exists
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/vars/{{ machine }}.yml"
+      register: machine_vars_file
+      tags: [always]
+
+    - name: Fail on an unknown machine
+      ansible.builtin.fail:
+        msg: "No vars/{{ machine }}.yml next to this playbook."
+      when: not machine_vars_file.stat.exists
+      tags: [always]
+
+    - name: Load common and machine vars
+      ansible.builtin.include_vars:
+        file: "{{ item }}"
+      loop:
+        - "{{ playbook_dir }}/vars/common.yml"
+        - "{{ playbook_dir }}/vars/{{ machine }}.yml"
+      tags: [always]
+
+    - name: This playbook is for Fedora only
+      ansible.builtin.assert:
+        that: ansible_facts.distribution == 'Fedora'
+        fail_msg: "Expected Fedora, found {{ ansible_facts.distribution }}."
+      tags: [always]
+
+    - name: Every Firefox extension ID must be filled in
+      ansible.builtin.assert:
+        that: firefox_extensions | selectattr('id', 'search', 'TODO') | list | length == 0
+        fail_msg: >-
+          A Firefox extension ID in vars/common.yml is still a TODO. Get the real
+          ID from about:support (Add-ons table) on a Firefox that has it installed.
+      tags: [always]
+
+    - name: Combine common and machine lists
+      ansible.builtin.set_fact:
+        all_rpm_packages: "{{ common_rpm_packages + common_keep_packages + (machine_rpm_packages | default([])) }}"
+        all_flatpak_apps: "{{ common_flatpak_apps + (machine_flatpak_apps | default([])) }}"
+        reboot_reasons: []
+      tags: [always]
+
+  tasks:
+    # ===================================================================
+    # Base system
+    # ===================================================================
+    - name: Set hostname
+      ansible.builtin.hostname:
+        name: "{{ machine_hostname }}"
+        use: systemd
+
+    # GNOME Software queues "offline" updates for the next reboot. While one
+    # is queued, dnf run from Ansible hangs, so cancel it first (GNOME
+    # Software re-queues it later on its own).
+    - name: Cancel any queued GNOME Software offline update
+      ansible.builtin.command: dnf5 offline clean
+      changed_when: false
+      failed_when: false
+
+    - name: Install RPM packages
+      ansible.builtin.dnf5:
+        name: "{{ all_rpm_packages }}"
+        state: present
+
+    # --- Removal. dnf removes "unused" dependencies along with each package,
+    # so anything we rely on is marked user-installed first. ---
+    - name: List user-installed packages
+      ansible.builtin.command: dnf5 repoquery --userinstalled --queryformat '%{name}\n'
+      register: userinstalled
+      changed_when: false
+      check_mode: false
+
+    - name: Mark keep-list packages as user-installed
+      ansible.builtin.command: >-
+        dnf5 -y mark user {{ common_keep_packages | difference(userinstalled.stdout_lines) | join(' ') }}
+      when: common_keep_packages | difference(userinstalled.stdout_lines) | length > 0
+      changed_when: true
+
+    - name: Find which removal-list packages are still installed
+      ansible.builtin.shell: |
+        rpm -q --qf '%{NAME}\n' {{ machine_remove_packages | join(' ') }} | grep -v 'is not installed' || true
+      register: remove_present
+      changed_when: false
+      check_mode: false
+      when: machine_remove_packages | default([]) | length > 0
+
+    - name: Remove unwanted packages (and what only they needed)
+      ansible.builtin.command: dnf5 -y remove {{ remove_present.stdout_lines | join(' ') }}
+      when:
+        - remove_present is not skipped
+        - remove_present.stdout_lines | length > 0
+      changed_when: true
+
+    # --- Flatpak (Flathub only for apps with no RPM) ---
+    - name: Ensure the Flathub remote exists
+      ansible.builtin.command: >
+        flatpak remote-add --if-not-exists --system flathub
+        https://flathub.org/repo/flathub.flatpakrepo
+      changed_when: false
+
+    - name: Make sure Flathub is enabled and unfiltered (Fedora can add it filtered)
+      ansible.builtin.command: flatpak remote-modify --system --enable --no-filter flathub
+      changed_when: false
+
+    - name: List installed Flatpak apps
+      ansible.builtin.command: flatpak list --system --app --columns=application
+      register: flatpak_list
+      changed_when: false
+      check_mode: false
+
+    - name: Install missing Flatpak apps
+      ansible.builtin.command: >-
+        flatpak install -y --system flathub
+        {{ all_flatpak_apps | difference(flatpak_list.stdout_lines) | join(' ') }}
+      when: all_flatpak_apps | difference(flatpak_list.stdout_lines) | length > 0
+      changed_when: true
+
+    # --- SeaDrive (AppImage: no RPM or Flatpak exists) ---
+    - name: Ensure SeaDrive install directory exists
+      ansible.builtin.file:
+        path: "{{ seadrive_install_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Download SeaDrive AppImage
+      ansible.builtin.get_url:
+        url: "{{ seadrive_appimage_url }}"
+        dest: "{{ seadrive_install_dir }}/SeaDrive-x86_64-{{ seadrive_version }}.AppImage"
+        mode: "0755"
+        force: false
+
+    - name: Symlink current SeaDrive AppImage to a stable path
+      ansible.builtin.file:
+        src: "{{ seadrive_install_dir }}/SeaDrive-x86_64-{{ seadrive_version }}.AppImage"
+        dest: "{{ seadrive_install_dir }}/seadrive-client.AppImage"
+        state: link
+        force: true
+
+    - name: Install SeaDrive .desktop launcher
+      ansible.builtin.copy:
+        dest: /usr/share/applications/seadrive-client.desktop
+        mode: "0644"
+        content: |
+          [Desktop Entry]
+          Type=Application
+          Name=SeaDrive
+          Comment=SeaDrive - access Seafile files on demand like a network drive
+          Exec={{ seadrive_install_dir }}/seadrive-client.AppImage
+          Icon=seafile
+          Categories=Network;FileTransfer;
+          Terminal=false
+
+    # SeaDrive mounts at ~/SeaDrive and shows in Files under Devices.
+    - name: Start SeaDrive at login (system-wide autostart)
+      ansible.builtin.copy:
+        dest: /etc/xdg/autostart/seadrive.desktop
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Desktop Entry]
+          Type=Application
+          Name=SeaDrive
+          Exec={{ seadrive_install_dir }}/seadrive-client.AppImage
+          Terminal=false
+          StartupNotify=false
+          X-GNOME-Autostart-enabled=true
+      when: feature_seadrive_autostart | default(false) | bool
+
+    # ===================================================================
+    # Nothing listens, nothing is discovered
+    # ===================================================================
+    - name: Mask system services that should never run
+      ansible.builtin.shell: |
+        state=$(systemctl is-enabled {{ item }} 2>/dev/null || true)
+        if [ "$state" = masked ]; then echo unchanged
+        else systemctl mask --now {{ item }} >/dev/null 2>&1 && echo changed; fi
+      loop: "{{ common_masked_services }}"
+      register: mask_result
+      changed_when: mask_result.stdout is match('changed')
+
+    - name: Mask user services for every user
+      ansible.builtin.shell: |
+        state=$(systemctl --global is-enabled {{ item }} 2>/dev/null || true)
+        if [ "$state" = masked ]; then echo unchanged
+        else systemctl --global mask {{ item }} >/dev/null 2>&1 && echo changed; fi
+      loop: "{{ machine_masked_user_units | default([]) }}"
+      register: mask_user_result
+      changed_when: mask_user_result.stdout is match('changed')
+
+    - name: Ensure drop-in directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/systemd/resolved.conf.d
+        - /etc/systemd/system/bluetooth.service.d
+
+    - name: Turn off LLMNR and mDNS in systemd-resolved
+      ansible.builtin.copy:
+        dest: /etc/systemd/resolved.conf.d/90-no-llmnr-mdns.conf
+        mode: "0644"
+        content: |
+          # workstation-deploy.yml: no name-resolution listeners on the network.
+          [Resolve]
+          LLMNR=no
+          MulticastDNS=no
+      register: resolved_conf
+
+    - name: Restart systemd-resolved
+      ansible.builtin.systemd_service:
+        name: systemd-resolved
+        state: restarted
+      when: resolved_conf is changed
+
+    # --- firewalld: drop everything inbound ---
+    - name: Ensure firewalld is enabled and running
+      ansible.builtin.systemd_service:
+        name: firewalld
+        enabled: true
+        state: started
+
+    - name: Read the default firewalld zone
+      ansible.builtin.command: firewall-cmd --get-default-zone
+      register: fw_default_zone
+      changed_when: false
+      check_mode: false
+
+    - name: Set the default zone to drop (runtime and permanent)
+      ansible.builtin.command: firewall-cmd --set-default-zone=drop
+      when: fw_default_zone.stdout != 'drop'
+      changed_when: true
+
+    # ===================================================================
+    # IPv6 off (kernel boot option)
+    # ===================================================================
+    - name: Read the default kernel's boot options
+      ansible.builtin.command: grubby --info=DEFAULT
+      register: grubby_info
+      changed_when: false
+      check_mode: false
+      when: feature_disable_ipv6 | default(false) | bool
+
+    - name: Add ipv6.disable=1 to every installed and future kernel
+      ansible.builtin.command: grubby --update-kernel=ALL --args=ipv6.disable=1
+      when:
+        - feature_disable_ipv6 | default(false) | bool
+        - "'ipv6.disable=1' not in grubby_info.stdout"
+      register: grubby_ipv6
+      changed_when: true
+
+    - name: Note reboot for IPv6
+      ansible.builtin.set_fact:
+        reboot_reasons: "{{ reboot_reasons + ['IPv6 disable takes effect after reboot'] }}"
+      when: grubby_ipv6 is changed
+
+    # ===================================================================
+    # GNOME: lockdown (screen lock, no sharing, GNOME leaves USBGuard
+    # alone) and the auto-hiding dock. Both are system-wide dconf, so the
+    # profile and directories are set up if either feature is on.
+    # ===================================================================
+    - name: dconf user profile reads the user database
+      ansible.builtin.lineinfile:
+        path: /etc/dconf/profile/user
+        line: "user-db:user"
+        insertbefore: BOF
+        create: true
+        mode: "0644"
+      when: (feature_gnome_lockdown | default(false) | bool) or (feature_dock | default(false) | bool)
+
+    - name: dconf user profile includes the local system database
+      ansible.builtin.lineinfile:
+        path: /etc/dconf/profile/user
+        line: "system-db:local"
+        insertafter: "^user-db:user"
+      when: (feature_gnome_lockdown | default(false) | bool) or (feature_dock | default(false) | bool)
+
+    - name: Ensure dconf local directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/dconf/db/local.d
+        - /etc/dconf/db/local.d/locks
+      when: (feature_gnome_lockdown | default(false) | bool) or (feature_dock | default(false) | bool)
+
+    - name: GNOME settings
+      ansible.builtin.copy:
+        dest: /etc/dconf/db/local.d/00-workstation
+        mode: "0644"
+        content: |
+          # workstation-deploy.yml
+          [org/gnome/desktop/session]
+          idle-delay=uint32 {{ screen_lock_idle_seconds }}
+
+          [org/gnome/desktop/screensaver]
+          lock-enabled=true
+          lock-delay=uint32 0
+
+          [org/gnome/desktop/notifications]
+          show-in-lock-screen=false
+
+          # GNOME's own USB protection changes USBGuard's policy at runtime
+          # (it can allow new devices while unlocked). USBGuard's rules
+          # alone decide here.
+          [org/gnome/desktop/privacy]
+          usb-protection=false
+
+          [org/gnome/desktop/remote-desktop/rdp]
+          enable=false
+
+          # Windows network discovery (gvfs starts wsdd, which listens on
+          # UDP 3702). wsdd can't be removed: gvfs depends on it.
+          [org/gnome/system/wsdd]
+          display-mode='disabled'
+      register: dconf_settings
+      when: feature_gnome_lockdown | default(false) | bool
+
+    - name: Lock those GNOME settings
+      ansible.builtin.copy:
+        dest: /etc/dconf/db/local.d/locks/00-workstation
+        mode: "0644"
+        content: |
+          /org/gnome/desktop/session/idle-delay
+          /org/gnome/desktop/screensaver/lock-enabled
+          /org/gnome/desktop/screensaver/lock-delay
+          /org/gnome/desktop/notifications/show-in-lock-screen
+          /org/gnome/desktop/privacy/usb-protection
+          /org/gnome/desktop/remote-desktop/rdp/enable
+          /org/gnome/system/wsdd/display-mode
+      register: dconf_locks
+      when: feature_gnome_lockdown | default(false) | bool
+
+    # Dash to Dock from the Fedora repos. Defaults only (not locked), so
+    # changes made in the dock's own settings still stick.
+    - name: Install Dash to Dock
+      ansible.builtin.dnf5:
+        name: gnome-shell-extension-dash-to-dock
+        state: present
+      when: feature_dock | default(false) | bool
+
+    - name: Dock defaults (auto-hide; shows when the mouse hits the bottom edge)
+      ansible.builtin.copy:
+        dest: /etc/dconf/db/local.d/10-dock
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # workstation-deploy.yml
+          [org/gnome/shell]
+          enabled-extensions=['background-logo@fedorahosted.org', 'dash-to-dock@micxgx.gmail.com']
+
+          [org/gnome/shell/extensions/dash-to-dock]
+          dock-position='BOTTOM'
+          dock-fixed=false
+          autohide=true
+          intellihide=false
+          extend-height=false
+      register: dock_dconf
+      when: feature_dock | default(false) | bool
+
+    - name: Rebuild the dconf database
+      ansible.builtin.command: dconf update
+      when: dconf_settings is changed or dconf_locks is changed or dock_dconf is changed
+      changed_when: true
+
+    # ===================================================================
+    # Bluetooth: AirPods only (off at boot, no input devices, no OBEX)
+    # ===================================================================
+    - name: Check the bluetoothd path used by the drop-in
+      ansible.builtin.stat:
+        path: /usr/libexec/bluetooth/bluetoothd
+      register: bluetoothd_bin
+      when: feature_bluetooth_lockdown | default(false) | bool
+
+    - name: Stop if bluetoothd is somewhere else
+      ansible.builtin.fail:
+        msg: "/usr/libexec/bluetooth/bluetoothd not found - check `systemctl cat bluetooth` and fix the drop-in path."
+      when:
+        - feature_bluetooth_lockdown | default(false) | bool
+        - not bluetoothd_bin.stat.exists
+
+    - name: Bluetooth stays off until turned on in quick settings
+      ansible.builtin.lineinfile:
+        path: /etc/bluetooth/main.conf
+        regexp: '^#?\s*AutoEnable\s*='
+        line: "AutoEnable=false"
+        insertafter: '^\[Policy\]'
+      register: bt_autoenable
+      when: feature_bluetooth_lockdown | default(false) | bool
+
+    - name: Run bluetoothd without the input plugin (no keyboards or mice)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/bluetooth.service.d/10-no-input.conf
+        mode: "0644"
+        content: |
+          # workstation-deploy.yml: nothing can pair as a keyboard or mouse.
+          [Service]
+          ExecStart=
+          ExecStart=/usr/libexec/bluetooth/bluetoothd --noplugin=input
+      register: bt_dropin
+      when: feature_bluetooth_lockdown | default(false) | bool
+
+    - name: Restart Bluetooth with the new settings
+      ansible.builtin.systemd_service:
+        name: bluetooth
+        state: restarted
+        daemon_reload: true
+      when: bt_autoenable is changed or bt_dropin is changed
+
+    # ===================================================================
+    # USBGuard: block unknown USB devices
+    # ===================================================================
+    - name: Count allow rules in the USBGuard policy
+      ansible.builtin.shell: grep -c '^allow' /etc/usbguard/rules.conf || true
+      register: usbguard_rule_count
+      changed_when: false
+      check_mode: false
+      when: feature_usbguard | default(false) | bool
+
+    - name: Generate a policy from the devices plugged in now
+      ansible.builtin.command: usbguard generate-policy
+      register: usbguard_generated
+      changed_when: false
+      check_mode: false
+      when:
+        - feature_usbguard | default(false) | bool
+        - usbguard_rule_count.stdout | int == 0
+
+    - name: Review the generated USBGuard policy
+      ansible.builtin.pause:
+        prompt: |
+
+          Proposed USBGuard policy. Every device listed stays allowed; anything
+          else is blocked once USBGuard starts. Check the internal Bluetooth
+          adapter and your security keys and break-glass drives are present.
+
+          {{ usbguard_generated.stdout }}
+
+          Type yes to install this policy and start USBGuard, anything else to stop
+      register: usbguard_confirm
+      when: usbguard_generated is not skipped
+
+    - name: Stop unless the policy was confirmed
+      ansible.builtin.fail:
+        msg: "USBGuard policy not confirmed. Plug in the devices you want allowed and re-run."
+      when:
+        - usbguard_confirm is not skipped
+        - usbguard_confirm.user_input | trim | lower != 'yes'
+
+    - name: Install the confirmed USBGuard policy
+      ansible.builtin.copy:
+        dest: /etc/usbguard/rules.conf
+        content: "{{ usbguard_generated.stdout }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      when: usbguard_confirm is not skipped
+
+    - name: USBGuard daemon settings (block anything not in the policy)
+      ansible.builtin.lineinfile:
+        path: /etc/usbguard/usbguard-daemon.conf
+        regexp: '^{{ item.key }}='
+        line: "{{ item.key }}={{ item.value }}"
+      loop:
+        - { key: ImplicitPolicyTarget, value: block }
+        - { key: PresentDevicePolicy, value: apply-policy }
+        - { key: InsertedDevicePolicy, value: apply-policy }
+      register: usbguard_daemon_conf
+      when: feature_usbguard | default(false) | bool
+
+    - name: Enable and start USBGuard
+      ansible.builtin.systemd_service:
+        name: usbguard
+        enabled: true
+        state: "{{ 'restarted' if usbguard_daemon_conf is changed else 'started' }}"
+      when: feature_usbguard | default(false) | bool
+
+    # ===================================================================
+    # Updates: security auto-applied, the rest via GNOME Software
+    # ===================================================================
+    - name: dnf5-automatic applies security updates only, never reboots
+      ansible.builtin.copy:
+        dest: /etc/dnf/automatic.conf
+        mode: "0644"
+        content: |
+          # workstation-deploy.yml. Everything else is downloaded and
+          # offered by GNOME Software.
+          [commands]
+          upgrade_type = security
+          download_updates = yes
+          apply_updates = yes
+          reboot = never
+
+          [emitters]
+          emit_via = stdio
+
+    - name: Enable the dnf5-automatic timer
+      ansible.builtin.systemd_service:
+        name: dnf5-automatic.timer
+        enabled: true
+        state: started
+
+    # ===================================================================
+    # Firefox policy
+    # ===================================================================
+    - name: Build Firefox extension settings (allow-list; everything else blocked)
+      ansible.builtin.set_fact:
+        firefox_extension_settings: >-
+          {{ firefox_extension_settings | default({'*': {
+               'installation_mode': 'blocked',
+               'blocked_install_message': 'Extensions are managed by workstation-deploy.yml.'
+             }}) | combine({
+               item.id: {'installation_mode': 'force_installed', 'install_url': item.url}
+             }) }}
+      loop: "{{ firefox_extensions }}"
+
+    - name: Ensure the Firefox policies directory exists
+      ansible.builtin.file:
+        path: /etc/firefox/policies
+        state: directory
+        mode: "0755"
+
+    - name: Firefox enterprise policy
+      ansible.builtin.copy:
+        dest: /etc/firefox/policies/policies.json
+        mode: "0644"
+        content: "{{ {'policies': firefox_policy} | to_nice_json }}\n"
+      vars:
+        firefox_policy:
+          DisableTelemetry: true
+          DisableFirefoxStudies: true
+          DisablePocket: true
+          # DNS stays on the tunnel's DNS server, not a public DoH provider.
+          DNSOverHTTPS: { Enabled: false, Locked: true }
+          HttpsOnlyMode: enabled
+          EnableTrackingProtection:
+            Value: true
+            Locked: true
+            Cryptomining: true
+            Fingerprinting: true
+          FirefoxHome: { SponsoredTopSites: false, SponsoredPocket: false }
+          # Cookies and history are kept (no clearing on shutdown).
+          Cookies: { Behavior: reject-tracker-and-partition-foreign, Locked: true }
+          PasswordManagerEnabled: false        # Bitwarden does this
+          DisableFirefoxAccounts: true         # no Sync
+          DontCheckDefaultBrowser: true
+          SearchSuggestEnabled: false
+          FirefoxSuggest:
+            WebSuggestions: false
+            SponsoredSuggestions: false
+            ImproveSuggest: false
+            Locked: true
+          NetworkPrediction: false
+          EncryptedMediaExtensions: { Enabled: false, Locked: true }   # no DRM
+          UserMessaging:
+            ExtensionRecommendations: false
+            FeatureRecommendations: false
+            UrlbarInterventions: false
+            SkipOnboarding: true
+            MoreFromMozilla: false
+            Locked: true
+          Preferences:
+            media.peerconnection.enabled: { Value: false, Status: locked }   # WebRTC off
+            privacy.query_stripping.enabled: { Value: true, Status: locked } # strip tracking params from links
+          ExtensionSettings: "{{ firefox_extension_settings }}"
+
+    # ===================================================================
+    # Smaller pieces
+    # ===================================================================
+    - name: Enable pcscd (YubiKey TOTP in Yubico Authenticator)
+      ansible.builtin.systemd_service:
+        name: pcscd.socket
+        enabled: true
+        state: started
+
+    - name: Point chrony at the VLAN gateway
+      ansible.builtin.lineinfile:
+        path: /etc/chrony.conf
+        regexp: '^(pool|server) '
+        line: "server {{ ntp_server }} iburst"
+      register: chrony_conf
+      when: ntp_server | default('') | length > 0
+
+    - name: Restart chronyd
+      ansible.builtin.systemd_service:
+        name: chronyd
+        state: restarted
+      when: chrony_conf is changed
+
+    # --- Printer: client of the home CUPS host only ---
+    - name: Check whether the printer queue already exists
+      ansible.builtin.command: lpstat -p "{{ printer_name }}"
+      register: printer_check
+      changed_when: false
+      check_mode: false
+      failed_when: false
+      when: feature_printer | default(false) | bool
+
+    - name: Add the printer queue (served by the CUPS host)
+      ansible.builtin.command: >-
+        lpadmin -p {{ printer_name }} -E -v {{ printer_uri }} -m everywhere
+      register: printer_add
+      changed_when: printer_add.rc == 0
+      failed_when: false
+      when:
+        - feature_printer | default(false) | bool
+        - printer_check.rc != 0
+
+    - name: Warn if the printer could not be added
+      ansible.builtin.debug:
+        msg: "Printer {{ printer_name }} not added (is 10.0.70.2 reachable?). Re-run at home to retry. lpadmin said: {{ printer_add.stderr | default('') | trim }}"
+      when:
+        - printer_add is not skipped
+        - printer_add.rc | default(0) != 0
+
+    # ===================================================================
+    # Network: MAC randomization, trusted Wi-Fi, WireGuard, dispatcher.
+    # Before Wazuh: enrollment (TCP 1515) is only allowed from the reserved
+    # address. Re-applying Home Wi-Fi briefly drops the connection.
+    # ===================================================================
+    - name: Randomize MAC addresses by default
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/conf.d/50-mac-randomization.conf
+        mode: "0644"
+        content: |
+          # workstation-deploy.yml: random MAC on every network unless a
+          # profile overrides it (Home Wi-Fi keeps the real one for the
+          # OPNsense reservation).
+          [device]
+          wifi.scan-rand-mac-address=yes
+
+          [connection]
+          wifi.cloned-mac-address=random
+          ethernet.cloned-mac-address=random
+      register: nm_mac_conf
+      when: trusted_connection is defined
+
+    - name: Reload NetworkManager configuration
+      ansible.builtin.command: nmcli general reload conf
+      when: nm_mac_conf is changed
+      changed_when: true
+
+    - name: List NetworkManager connections
+      ansible.builtin.command: nmcli -g NAME connection show
+      register: nm_connections
+      changed_when: false
+      check_mode: false
+
+    - name: The trusted Wi-Fi profile must exist
+      ansible.builtin.fail:
+        msg: "No NetworkManager profile named '{{ trusted_connection }}'. Connect to it once, then re-run."
+      when:
+        - trusted_connection is defined
+        - trusted_connection not in nm_connections.stdout_lines
+
+    - name: Read the trusted profile's settings
+      ansible.builtin.command: >-
+        nmcli -g ipv4.method,802-11-wireless.cloned-mac-address
+        connection show "{{ trusted_connection }}"
+      register: trusted_current
+      changed_when: false
+      check_mode: false
+      when: trusted_connection is defined
+
+    # DHCP + real MAC: OPNsense's reservation gives the laptop .14. No static
+    # address on the laptop (static/MAC flips dropped the link).
+    # Only touched when it differs, so a matching profile is never reconnected.
+    - name: DHCP and the real MAC on the trusted profile
+      ansible.builtin.command: >-
+        nmcli connection modify "{{ trusted_connection }}"
+        ipv4.method auto
+        ipv4.addresses ""
+        ipv4.gateway ""
+        802-11-wireless.cloned-mac-address permanent
+      register: trusted_modified
+      when:
+        - trusted_connection is defined
+        - trusted_current.stdout_lines != ['auto', 'permanent']
+      changed_when: true
+
+    # --- WireGuard: import from tmpfs, then set routes/DNS/autoconnect ---
+    - name: Stop if a tunnel needs importing and its config isn't decrypted
+      ansible.builtin.stat:
+        path: "{{ wg_import_dir }}/{{ item.name }}.conf"
+      loop: "{{ wireguard_tunnels | default([]) }}"
+      register: wg_files
+      when:
+        - feature_wireguard | default(false) | bool
+        - item.name not in nm_connections.stdout_lines
+
+    - name: Fail on a missing WireGuard config
+      ansible.builtin.fail:
+        msg: "{{ wg_import_dir }}/{{ item.item.name }}.conf not found. Decrypt the break-glass drive backup into the tmpfs first (header step 4)."
+      loop: "{{ wg_files.results | default([]) }}"
+      when:
+        - item is not skipped
+        - not item.stat.exists
+
+    - name: Drop PostUp/PreDown lines (NetworkManager uses ipv4.routes instead)
+      ansible.builtin.lineinfile:
+        path: "{{ wg_import_dir }}/{{ item.name }}.conf"
+        regexp: '^\s*(PostUp|PreDown)\s*='
+        state: absent
+      loop: "{{ wireguard_tunnels | default([]) }}"
+      when:
+        - feature_wireguard | default(false) | bool
+        - item.name not in nm_connections.stdout_lines
+
+    - name: Import WireGuard configs into NetworkManager
+      ansible.builtin.command: >-
+        nmcli connection import type wireguard file {{ wg_import_dir }}/{{ item.name }}.conf
+      loop: "{{ wireguard_tunnels | default([]) }}"
+      when:
+        - feature_wireguard | default(false) | bool
+        - item.name not in nm_connections.stdout_lines
+      register: wg_imported
+      changed_when: true
+
+    - name: Take freshly imported tunnels down (imports can start them right away)
+      ansible.builtin.command: nmcli connection down "{{ item.item.name }}"
+      loop: "{{ wg_imported.results | default([]) }}"
+      when: item is changed
+      changed_when: false
+      failed_when: false
+
+    - name: Tunnel settings (manual start, DNS route, all DNS through the tunnel, no IPv6)
+      ansible.builtin.shell: |
+        cur=$(nmcli -g connection.autoconnect,ipv4.dns-priority,ipv4.dns-search,ipv4.routes,ipv6.method \
+              connection show "{{ item.name }}" | tr '\n' '|')
+        want="no|-50|~.|{{ item.dns_route }}|disabled|"
+        if [ "$cur" = "$want" ]; then echo unchanged; exit 0; fi
+        nmcli connection modify "{{ item.name }}" \
+          connection.autoconnect no \
+          ipv4.dns-priority -50 \
+          ipv4.dns-search "~." \
+          ipv4.routes "{{ item.dns_route }}" \
+          ipv6.method disabled
+        echo "changed (was: $cur)"
+      loop: "{{ wireguard_tunnels | default([]) }}"
+      register: wg_settings
+      changed_when: wg_settings.stdout is match('changed')
+      when: feature_wireguard | default(false) | bool
+
+    - name: Dispatcher - wg0 up everywhere except the trusted Wi-Fi
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/dispatcher.d/50-wg-untrusted
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # workstation-deploy.yml
+          # On any Wi-Fi or wired connection coming up: trusted profile -> tunnel
+          # down, anything else -> tunnel up. No health checks, no retries, no
+          # failover. Stands aside entirely while wg1 (manual fallback) is up.
+          # Matches the NetworkManager profile name, not the SSID: the profile
+          # holds the PSK, so a look-alike network can't impersonate it.
+          IFACE="$1"
+          ACTION="$2"
+          TRUSTED="{{ trusted_connection }}"
+          TUNNEL="{{ wg_auto_tunnel }}"
+
+          [ "$ACTION" = "up" ] || exit 0
+          case "$IFACE" in
+            wl*|en*) ;;
+            *) exit 0 ;;
+          esac
+
+          nmcli -t -f NAME connection show --active | grep -qx 'wg1' && exit 0
+
+          if [ "$CONNECTION_ID" = "$TRUSTED" ]; then
+            nmcli connection down "$TUNNEL" >/dev/null 2>&1 || true
+          else
+            nmcli connection up "$TUNNEL" >/dev/null 2>&1 || true
+          fi
+          exit 0
+      register: dispatcher_script
+      when: feature_wireguard | default(false) | bool
+
+    - name: Restore SELinux labels on the dispatcher script
+      ansible.builtin.command: restorecon -v /etc/NetworkManager/dispatcher.d/50-wg-untrusted
+      when: dispatcher_script is changed
+      changed_when: true
+
+    - name: Re-apply the trusted profile so the real MAC takes effect
+      ansible.builtin.command: nmcli connection up "{{ trusted_connection }}"
+      when: trusted_modified is changed
+      changed_when: true
+
+    # ===================================================================
+    # Wazuh agent (RPM). Same model as the fleet's wazuh-agent.yml: the
+    # agent keeps no Wazuh repo, key or version lock. The repo and key are
+    # added only for a fresh install and removed again in the same run, so
+    # dnf can never move the agent past the manager. Upgrades are pushed
+    # from the manager (agent_upgrade) while the laptop is online.
+    # ===================================================================
+    - name: Check whether the agent is installed
+      ansible.builtin.command: rpm -q --qf '%{VERSION}-%{RELEASE}' wazuh-agent
+      register: wazuh_installed
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: feature_wazuh_agent | default(false) | bool
+
+    - name: A first install needs the enrollment password
+      ansible.builtin.fail:
+        msg: "wazuh-agent isn't installed yet, so the enrollment password is required. Re-run and enter it at the prompt."
+      when:
+        - feature_wazuh_agent | default(false) | bool
+        - wazuh_installed.rc != 0
+        - wazuh_registration_password | length == 0
+
+    - name: Fresh install (temporary repo, pinned agent)
+      when:
+        - feature_wazuh_agent | default(false) | bool
+        - wazuh_installed.rc != 0
+      block:
+        - name: Install the Wazuh signing key (checksum-pinned, removed again below)
+          ansible.builtin.get_url:
+            url: https://packages.wazuh.com/key/GPG-KEY-WAZUH
+            dest: /etc/pki/rpm-gpg/RPM-GPG-KEY-WAZUH
+            checksum: "sha256:{{ wazuh_key_sha256 }}"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Import the Wazuh key into rpm
+          ansible.builtin.rpm_key:
+            key: /etc/pki/rpm-gpg/RPM-GPG-KEY-WAZUH
+            state: present
+          ignore_errors: "{{ ansible_check_mode }}"
+
+        - name: Add the Wazuh repo (removed again below)
+          ansible.builtin.copy:
+            dest: /etc/yum.repos.d/wazuh.repo
+            mode: "0644"
+            content: |
+              [wazuh]
+              name=Wazuh
+              baseurl=https://packages.wazuh.com/4.x/yum/
+              gpgcheck=1
+              gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-WAZUH
+              enabled=0
+
+        - name: Install the pinned Wazuh agent (enrolls on first install)
+          ansible.builtin.dnf5:
+            name: "wazuh-agent-{{ wazuh_agent_version }}"
+            enablerepo: wazuh
+            state: present
+          environment:
+            WAZUH_MANAGER: "{{ wazuh_manager }}"
+            WAZUH_AGENT_NAME: "{{ machine_hostname }}"
+            WAZUH_AGENT_GROUP: "{{ wazuh_agent_groups }}"
+            WAZUH_REGISTRATION_PASSWORD: "{{ wazuh_registration_password }}"
+
+    - name: Remove the Wazuh repo (upgrades come from the manager)
+      ansible.builtin.file:
+        path: /etc/yum.repos.d/wazuh.repo
+        state: absent
+      when: feature_wazuh_agent | default(false) | bool
+
+    - name: Remove the Wazuh repo key file
+      ansible.builtin.file:
+        path: /etc/pki/rpm-gpg/RPM-GPG-KEY-WAZUH
+        state: absent
+      when: feature_wazuh_agent | default(false) | bool
+
+    - name: Read dnf version locks
+      ansible.builtin.command: dnf versionlock list
+      register: wazuh_versionlocks
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: feature_wazuh_agent | default(false) | bool
+
+    - name: Release any version lock on wazuh-agent (no repo, so nothing for dnf to upgrade)
+      ansible.builtin.command: dnf versionlock delete wazuh-agent
+      changed_when: true
+      when:
+        - feature_wazuh_agent | default(false) | bool
+        - "'wazuh-agent' in wazuh_versionlocks.stdout"
+
+    - name: Enable and start wazuh-agent
+      ansible.builtin.systemd_service:
+        name: wazuh-agent
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: feature_wazuh_agent | default(false) | bool
+
+    - name: Wait for the agent to report connected
+      ansible.builtin.command: grep -q "^status='connected'" /var/ossec/var/run/wazuh-agentd.state
+      register: agent_state
+      retries: 12
+      delay: 5
+      until: agent_state.rc == 0
+      changed_when: false
+      when: feature_wazuh_agent | default(false) | bool
+
+    - name: Remove the enrollment password (after a confirmed connection)
+      ansible.builtin.file:
+        path: /var/ossec/etc/authd.pass
+        state: absent
+      when: feature_wazuh_agent | default(false) | bool
+
+    - name: Reboot needed?
+      ansible.builtin.debug:
+        msg: "Reboot required: {{ reboot_reasons | join('; ') }}. Then run --tags verify."
+      when: reboot_reasons | length > 0
+
+    # A dry run stops here: the checks below read the live state, which a
+    # dry run has not changed yet. Use --tags verify (without --check).
+    - name: End a dry run before the verification section
+      ansible.builtin.meta: end_play
+      when: ansible_check_mode
+      tags: [always]
+
+    # ===================================================================
+    # VERIFICATION - read-only. Runs at the end of a normal run, or alone:
+    #   ansible-playbook workstation-deploy.yml -e machine=<name> --tags verify -K
+    # (press Enter at the Wazuh prompt). Failures fail the play; warnings
+    # are reported only.
+    # ===================================================================
+    - name: VERIFY | Initialise result lists
+      ansible.builtin.set_fact:
+        verify_failures: []
+        verify_warnings: []
+      tags: [verify]
+
+    - name: VERIFY | Gather installed RPMs
+      ansible.builtin.package_facts:
+        manager: rpm
+      tags: [verify]
+
+    - name: VERIFY | Required RPMs are installed
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['RPM missing: ' ~ item] }}"
+      loop: >-
+        {{ all_rpm_packages + ['libfido2']
+           + (['wazuh-agent'] if feature_wazuh_agent | default(false) | bool else [])
+           + (['gnome-shell-extension-dash-to-dock'] if feature_dock | default(false) | bool else []) }}
+      when: item not in ansible_facts.packages
+      tags: [verify]
+
+    - name: VERIFY | Removed packages are gone
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Still installed: ' ~ item] }}"
+      loop: "{{ machine_remove_packages | default([]) }}"
+      when: item in ansible_facts.packages
+      tags: [verify]
+
+    - name: VERIFY | Read installed Flatpak apps
+      ansible.builtin.command: flatpak list --system --app --columns=application
+      register: verify_flatpaks
+      changed_when: false
+      tags: [verify]
+
+    - name: VERIFY | Flatpak apps are installed
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Flatpak missing: ' ~ item] }}"
+      loop: "{{ all_flatpak_apps }}"
+      when: item not in verify_flatpaks.stdout_lines
+      tags: [verify]
+
+    - name: VERIFY | SeaDrive AppImage present and executable
+      ansible.builtin.stat:
+        path: "{{ seadrive_install_dir }}/seadrive-client.AppImage"
+      register: verify_seadrive
+      tags: [verify]
+
+    - name: VERIFY | SeaDrive missing
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['SeaDrive AppImage missing or not executable'] }}"
+      when: not verify_seadrive.stat.exists or not verify_seadrive.stat.executable
+      tags: [verify]
+
+    - name: VERIFY | Desktop defaults present (SeaDrive autostart, dock)
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      loop:
+        - { path: /etc/xdg/autostart/seadrive.desktop, want: "{{ feature_seadrive_autostart | default(false) | bool }}" }
+        - { path: /etc/dconf/db/local.d/10-dock, want: "{{ feature_dock | default(false) | bool }}" }
+      register: verify_desktop
+      when: item.want | bool
+      tags: [verify]
+
+    - name: VERIFY | Desktop default missing
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Missing: ' ~ item.item.path] }}"
+      loop: "{{ verify_desktop.results }}"
+      when:
+        - item is not skipped
+        - not item.stat.exists
+      tags: [verify]
+
+    # --- Firewall and listeners ---
+    - name: VERIFY | Active firewalld zones
+      ansible.builtin.command: firewall-cmd --get-active-zones
+      register: verify_zones
+      changed_when: false
+      tags: [verify]
+
+    - name: VERIFY | Only the drop zone is active
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Active firewalld zone other than drop: ' ~ item] }}"
+      loop: "{{ verify_zones.stdout_lines | reject('match', '^\\s') | list }}"
+      when: (item | split | first) != 'drop'   # line reads "drop (default)"
+      tags: [verify]
+
+    # Excluded: NetworkManager's DHCP client socket (port 68, only on DHCP
+    # networks) and Firefox's HTTP/3 (QUIC) client sockets, which are
+    # outbound UDP sockets, not services.
+    - name: VERIFY | Listening sockets outside loopback
+      ansible.builtin.shell: >-
+        ss -Htulnp | grep -v '"firefox"' | awk '{print $5 " " $7}'
+        | grep -Ev '^(127\.|\[::1\]|::1)' | grep -Ev '^[^ ]*:68 ' || true
+      register: verify_listeners
+      changed_when: false
+      tags: [verify]
+
+    - name: VERIFY | Something is listening on the network
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Non-loopback listeners: ' ~ (verify_listeners.stdout_lines | join(', '))] }}"
+      when: verify_listeners.stdout_lines | length > 0
+      tags: [verify]
+
+    - name: VERIFY | Masked services
+      ansible.builtin.command: systemctl is-enabled {{ item }}
+      loop: "{{ common_masked_services }}"
+      register: verify_masked
+      changed_when: false
+      failed_when: false
+      tags: [verify]
+
+    - name: VERIFY | Service not masked
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Not masked: ' ~ item.item] }}"
+      loop: "{{ verify_masked.results }}"
+      when: item.stdout | trim != 'masked'
+      tags: [verify]
+
+    # --- Boot ---
+    - name: VERIFY | Secure Boot state
+      ansible.builtin.command: mokutil --sb-state
+      register: verify_sb
+      changed_when: false
+      failed_when: false
+      tags: [verify]
+
+    - name: VERIFY | Secure Boot is off
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Secure Boot is not enabled (' ~ verify_sb.stdout | trim ~ ')'] }}"
+      when:
+        - require_secure_boot | default(false) | bool
+        - "'SecureBoot enabled' not in verify_sb.stdout"
+      tags: [verify]
+
+    - name: VERIFY | Running kernel options
+      ansible.builtin.slurp:
+        src: /proc/cmdline
+      register: verify_cmdline
+      tags: [verify]
+
+    - name: VERIFY | IPv6 still on (reboot pending)
+      ansible.builtin.set_fact:
+        verify_warnings: "{{ verify_warnings + ['IPv6 is still enabled in the running kernel - reboot, then re-verify'] }}"
+      when:
+        - feature_disable_ipv6 | default(false) | bool
+        - "'ipv6.disable=1' not in (verify_cmdline.content | b64decode)"
+      tags: [verify]
+
+    # --- Bluetooth ---
+    - name: VERIFY | Bluetooth AutoEnable setting
+      ansible.builtin.command: grep -Eq '^AutoEnable=false' /etc/bluetooth/main.conf
+      register: verify_bt_auto
+      changed_when: false
+      failed_when: false
+      when: feature_bluetooth_lockdown | default(false) | bool
+      tags: [verify]
+
+    - name: VERIFY | bluetoothd command line
+      ansible.builtin.command: systemctl show bluetooth -p ExecStart --value
+      register: verify_bt_exec
+      changed_when: false
+      when: feature_bluetooth_lockdown | default(false) | bool
+      tags: [verify]
+
+    - name: VERIFY | Bluetooth lockdown incomplete
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Bluetooth: ' ~ item.msg] }}"
+      loop:
+        - { bad: "{{ verify_bt_auto.rc | default(0) != 0 }}", msg: "AutoEnable=false not set" }
+        - { bad: "{{ 'noplugin=input' not in verify_bt_exec.stdout | default('') }}", msg: "bluetoothd still loads the input plugin" }
+      when:
+        - feature_bluetooth_lockdown | default(false) | bool
+        - item.bad | bool
+      tags: [verify]
+
+    # --- USBGuard ---
+    - name: VERIFY | USBGuard state and rule count
+      ansible.builtin.shell: |
+        systemctl is-active usbguard
+        grep -c '^allow' /etc/usbguard/rules.conf || true
+      register: verify_usbguard
+      changed_when: false
+      failed_when: false
+      when: feature_usbguard | default(false) | bool
+      tags: [verify]
+
+    - name: VERIFY | USBGuard not enforcing
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['USBGuard not active or policy empty: ' ~ (verify_usbguard.stdout_lines | join(' / '))] }}"
+      when:
+        - feature_usbguard | default(false) | bool
+        - verify_usbguard.stdout_lines[0] != 'active' or (verify_usbguard.stdout_lines[1] | int) == 0
+      tags: [verify]
+
+    # --- Network ---
+    - name: VERIFY | NetworkManager connections
+      ansible.builtin.command: nmcli -g NAME,AUTOCONNECT connection show
+      register: verify_nm
+      changed_when: false
+      tags: [verify]
+
+    - name: VERIFY | Tunnel profile missing or autoconnecting
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['WireGuard profile ' ~ item.name ~ ' missing or set to autoconnect'] }}"
+      loop: "{{ wireguard_tunnels | default([]) }}"
+      when:
+        - feature_wireguard | default(false) | bool
+        - (item.name ~ ':no') not in verify_nm.stdout_lines
+      tags: [verify]
+
+    - name: VERIFY | Tunnel profiles carry a preshared key
+      ansible.builtin.command: >-
+        grep -q '^preshared-key='
+        /etc/NetworkManager/system-connections/{{ item.name }}.nmconnection
+      loop: "{{ wireguard_tunnels | default([]) }}"
+      register: verify_wg_psk
+      changed_when: false
+      failed_when: false
+      when: feature_wireguard | default(false) | bool
+      tags: [verify]
+
+    - name: VERIFY | Tunnel profile without a preshared key
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['WireGuard profile ' ~ item.item.name ~ ' has no preshared key (the servers require one, so it will not handshake)'] }}"
+      loop: "{{ verify_wg_psk.results | default([]) }}"
+      when:
+        - item is not skipped
+        - item.rc != 0
+      tags: [verify]
+
+    - name: VERIFY | Dispatcher script present
+      ansible.builtin.stat:
+        path: /etc/NetworkManager/dispatcher.d/50-wg-untrusted
+      register: verify_dispatcher
+      when: feature_wireguard | default(false) | bool
+      tags: [verify]
+
+    - name: VERIFY | Dispatcher script missing
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Dispatcher script missing or not executable'] }}"
+      when:
+        - feature_wireguard | default(false) | bool
+        - not verify_dispatcher.stat.exists or not verify_dispatcher.stat.executable
+      tags: [verify]
+
+    - name: VERIFY | Trusted profile settings
+      ansible.builtin.command: nmcli -g ipv4.method,802-11-wireless.cloned-mac-address connection show "{{ trusted_connection }}"
+      register: verify_trusted
+      changed_when: false
+      failed_when: false
+      when: trusted_connection is defined
+      tags: [verify]
+
+    - name: VERIFY | Trusted profile not DHCP with the real MAC
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Trusted profile should be DHCP + permanent MAC, found: ' ~ (verify_trusted.stdout_lines | join(' / '))] }}"
+      when:
+        - trusted_connection is defined
+        - verify_trusted.stdout_lines != ['auto', 'permanent']
+      tags: [verify]
+
+    # --- Services and agents ---
+    - name: VERIFY | Timers and sockets enabled
+      ansible.builtin.command: systemctl is-enabled {{ item }}
+      loop: [dnf5-automatic.timer, pcscd.socket, firewalld.service]
+      register: verify_enabled
+      changed_when: false
+      failed_when: false
+      tags: [verify]
+
+    - name: VERIFY | Unit not enabled
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + [item.item ~ ' is ' ~ (item.stdout | trim)] }}"
+      loop: "{{ verify_enabled.results }}"
+      when: item.stdout | trim != 'enabled'
+      tags: [verify]
+
+    - name: VERIFY | Wazuh agent state
+      ansible.builtin.command: grep -q "^status='connected'" /var/ossec/var/run/wazuh-agentd.state
+      register: verify_wazuh
+      changed_when: false
+      failed_when: false
+      when: feature_wazuh_agent | default(false) | bool
+      tags: [verify]
+
+    - name: VERIFY | Wazuh agent not connected (warning - needs a path to the manager)
+      ansible.builtin.set_fact:
+        verify_warnings: "{{ verify_warnings + ['Wazuh agent not connected - expected only if neither Home Wi-Fi nor wg0 is up'] }}"
+      when:
+        - feature_wazuh_agent | default(false) | bool
+        - verify_wazuh.rc != 0
+      tags: [verify]
+
+    - name: VERIFY | Wazuh repo file
+      ansible.builtin.stat:
+        path: /etc/yum.repos.d/wazuh.repo
+      register: verify_wazuh_repo
+      when: feature_wazuh_agent | default(false) | bool
+      tags: [verify]
+
+    - name: VERIFY | No Wazuh repo left behind (upgrades come from the manager)
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['/etc/yum.repos.d/wazuh.repo exists - the agent keeps no repo'] }}"
+      when:
+        - feature_wazuh_agent | default(false) | bool
+        - verify_wazuh_repo.stat.exists
+      tags: [verify]
+
+    - name: VERIFY | Wazuh version locks
+      ansible.builtin.command: dnf versionlock list
+      register: verify_wazuh_lock
+      changed_when: false
+      failed_when: false
+      when: feature_wazuh_agent | default(false) | bool
+      tags: [verify]
+
+    - name: VERIFY | No version lock on wazuh-agent
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['wazuh-agent is version-locked - the manager upgrades it, remove the lock'] }}"
+      when:
+        - feature_wazuh_agent | default(false) | bool
+        - "'wazuh-agent' in verify_wazuh_lock.stdout"
+      tags: [verify]
+
+    - name: VERIFY | Firefox policy present
+      ansible.builtin.stat:
+        path: /etc/firefox/policies/policies.json
+      register: verify_ff
+      tags: [verify]
+
+    - name: VERIFY | Firefox policy missing
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['Firefox policies.json missing'] }}"
+      when: not verify_ff.stat.exists
+      tags: [verify]
+
+    - name: VERIFY | ssh-sk-helper present (FIDO2 resident keys)
+      ansible.builtin.stat:
+        path: /usr/libexec/openssh/ssh-sk-helper
+      register: verify_sk_helper
+      tags: [verify]
+
+    - name: VERIFY | ssh-sk-helper missing
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['ssh-sk-helper missing - FIDO2 SSH keys will not work'] }}"
+      when: not verify_sk_helper.stat.exists
+      tags: [verify]
+
+    - name: VERIFY | YubiKey visible to the normal user
+      ansible.builtin.command: ykman list
+      become: false
+      register: verify_ykman
+      changed_when: false
+      failed_when: false
+      tags: [verify]
+
+    - name: VERIFY | YubiKey not detected (warning)
+      ansible.builtin.set_fact:
+        verify_warnings: "{{ verify_warnings + ['ykman sees no YubiKey - plug one in (and allow it in USBGuard)'] }}"
+      when: verify_ykman.rc != 0 or (verify_ykman.stdout | trim | length == 0)
+      tags: [verify]
+
+    - name: VERIFY | Printer queue exists
+      ansible.builtin.command: lpstat -p "{{ printer_name }}"
+      become: false
+      register: verify_printer
+      changed_when: false
+      failed_when: false
+      when: feature_printer | default(false) | bool
+      tags: [verify]
+
+    - name: VERIFY | Printer queue missing (warning)
+      ansible.builtin.set_fact:
+        verify_warnings: "{{ verify_warnings + ['Printer queue ' ~ printer_name ~ ' not found - re-run at home'] }}"
+      when:
+        - feature_printer | default(false) | bool
+        - verify_printer.rc != 0
+      tags: [verify]
+
+    # --- Summary ---
+    - name: VERIFY | Warnings
+      ansible.builtin.debug:
+        msg: "{{ verify_warnings }}"
+      when: verify_warnings | length > 0
+      tags: [verify]
+
+    - name: VERIFY | Fail if any check failed
+      ansible.builtin.fail:
+        msg: "Verification FAILED: {{ verify_failures | join('; ') }}"
+      when: verify_failures | length > 0
+      tags: [verify]
+
+    - name: VERIFY | All checks passed
+      ansible.builtin.debug:
+        msg: "All verification checks passed for {{ machine }}."
+      when: verify_failures | length == 0
+      tags: [verify]

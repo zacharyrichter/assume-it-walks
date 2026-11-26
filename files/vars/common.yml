@@ -1,0 +1,69 @@
+---
+# vars/common.yml - settings shared by every workstation built from
+# workstation-deploy.yml. Per-machine choices live in vars/<machine>.yml.
+
+# SeaDrive: AppImage only (no RPM, no Flatpak). Bump the version to update.
+seadrive_version: "<pinned-version>"
+seadrive_appimage_url: "https://sos-ch-dk-2.exo.io/seafile-downloads/SeaDrive-x86_64-{{ seadrive_version }}.AppImage"
+seadrive_install_dir: "/opt/seadrive"
+
+# RPMs every workstation gets.
+common_rpm_packages:
+  - firefox
+  - yubikey-manager       # ykman CLI
+  - pcsc-lite             # pcscd, needed by Yubico Authenticator for TOTP
+  - fuse-libs             # libfuse.so.2, the AppImage runtime (SeaDrive)
+  - cups-client           # lpadmin / lpstat for the printer queue
+  - dnf5-plugin-automatic # security auto-updates
+
+# Flatpaks every workstation gets (apps with no Fedora RPM).
+common_flatpak_apps:
+  - com.yubico.yubioath   # Yubico Authenticator (TOTP)
+  - net.cozic.joplin_desktop
+  - org.jeffvli.feishin
+
+# Printer: queue on the home CUPS host only (PRINT VLAN). Queue name must
+# match the shared queue name on CUPS.
+printer_name: Office-Printer
+printer_uri: "ipp://10.0.70.2:631/printers/{{ printer_name }}"
+
+# Services masked on every workstation (nothing listens, nothing is
+# discovered). Masking a unit that isn't installed is harmless.
+common_masked_services:
+  - sshd.service
+  - avahi-daemon.service
+  - avahi-daemon.socket
+  - cups-browsed.service
+  - gnome-remote-desktop.service
+
+# Wazuh agent (same version, key and manager as the fleet playbook).
+# The version applies to a fresh install only and must be <= the manager's.
+# Upgrades are pushed from the manager (agent_upgrade), not by dnf.
+wazuh_agent_version: "<pinned-version>"
+wazuh_manager: "10.0.99.8"
+wazuh_key_sha256: "<sha256-of-wazuh-gpg-key>"
+
+# Packages dnf would otherwise drop as "unused" when the removal list runs.
+# They're marked user-installed before any removal so they stay.
+common_keep_packages:
+  - python3-libdnf5               # Ansible's dnf5 module needs it
+  - python3-rpm                   # Ansible's package_facts needs it
+  - rpm-plugin-systemd-inhibit    # no shutdown/sleep mid-update
+  - openssl                       # CLI, for certificate checks
+  - tmux
+  - zenity
+
+# Firefox: hardened by enterprise policy. Every extension not listed here is
+# blocked. IDs must match the add-on exactly (about:support -> Add-ons shows
+# them), or the force-install is itself blocked.
+firefox_extensions:
+  - id: "uBlock0@raymondhill.net"
+    url: "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
+  - id: "jid1-MnnxcxisBPnSXQ@jetpack"                      # Privacy Badger
+    url: "https://addons.mozilla.org/firefox/downloads/latest/privacy-badger17/latest.xpi"
+  - id: "{446900e4-71c2-419f-a6a7-df9c091e268b}"           # Bitwarden
+    url: "https://addons.mozilla.org/firefox/downloads/latest/bitwarden-password-manager/latest.xpi"
+  - id: "sponsorBlocker@ajay.app"                          # SponsorBlock
+    url: "https://addons.mozilla.org/firefox/downloads/latest/sponsorblock/latest.xpi"
+  - id: "redirector@einaregilsson.com"                     # Redirector (rules imported by hand)
+    url: "https://addons.mozilla.org/firefox/downloads/latest/redirector/latest.xpi"

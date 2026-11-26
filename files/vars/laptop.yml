@@ -1,0 +1,108 @@
+---
+# vars/laptop.yml - ThinkPad admin laptop. Locked down: nothing
+# inbound, IPv6 off, USBGuard, Bluetooth for AirPods only, WireGuard
+# auto-up on every network except Home Wi-Fi.
+
+machine_hostname: laptop
+
+# --- Feature flags ---
+feature_wireguard: true
+feature_usbguard: true
+feature_bluetooth_lockdown: true
+feature_gnome_lockdown: true
+feature_disable_ipv6: true
+feature_wazuh_agent: true
+feature_printer: true
+feature_seadrive_autostart: true     # SeaDrive starts at login
+feature_dock: true                   # Dash to Dock, auto-hiding at the bottom
+require_secure_boot: true            # verify fails if Secure Boot is off
+
+# NTP: empty keeps Fedora's default pool. The laptop roams, so the home
+# gateway isn't always reachable; the pool works on every network.
+ntp_server: ""
+
+# --- Packages ---
+machine_rpm_packages:
+  - wireguard-tools
+  - usbguard
+machine_flatpak_apps: []
+
+# Removed after install (checked by dry run). dnf also
+# removes what only these needed (Cockpit, Apache, libvirt/QEMU, clevis,
+# crash-report tooling): ~318 packages. Kept on purpose: Maps, Weather,
+# Contacts, Calendar, Clocks, LibreOffice.
+machine_remove_packages:
+  # VM guest agents (bare metal)
+  - open-vm-tools
+  - open-vm-tools-desktop
+  - qemu-guest-agent
+  - spice-vdagent
+  - spice-webdavd
+  - hyperv-daemons
+  - virtualbox-guest-additions
+  # Hardware disabled in BIOS or not fitted
+  - ModemManager
+  - fprintd
+  - fprintd-pam
+  - snapshot
+  - simple-scan
+  # Network services (file sharing, media sharing)
+  - gnome-user-share
+  - rygel
+  # Crash reporting
+  - abrt
+  - abrt-addon-ccpp
+  - abrt-addon-kerneloops
+  - abrt-addon-pstoreoops
+  - abrt-addon-vmcore
+  - abrt-addon-xorg
+  - abrt-cli
+  - abrt-dbus
+  - abrt-libs
+  - abrt-plugin-bodhi
+  - abrt-tui
+  # Installer leftovers
+  - anaconda-core
+  - anaconda-install-env-deps
+  - anaconda-live
+  - anaconda-tui
+  - anaconda-webui
+  # Apps not wanted here
+  - gnome-boxes
+  - gnome-connections
+  - gnome-tour
+  - gnome-browser-connector
+  - malcontent-control
+  - mediawriter
+  - showtime
+  - decibels
+
+# --- Trusted Wi-Fi (Home Wi-Fi) ---
+# Matched by NetworkManager profile name, not by SSID: the profile holds
+# the PSK, so a look-alike network with the same name can't match it.
+trusted_connection: "Home Wi-Fi"
+# Address: DHCP. OPNsense reserves 10.0.10.14 for the real MAC
+# (<real-wifi-mac>); the playbook only sets the profile to that MAC.
+
+# --- WireGuard ---
+# Decrypted configs are read from here (a tmpfs, see the header) and
+# imported into NetworkManager. dns_route replaces the old PostUp/PreDown
+# /32 route that forces each tunnel's DNS server onto the tunnel.
+wg_import_dir: "/run/wgimport/wireguard"
+wireguard_tunnels:
+  - name: wg0              # home (OPNsense)
+    dns_route: "10.0.200.1/32"
+  - name: wg1              # VPS fallback, manual only
+    dns_route: "10.0.201.1/32"
+wg_auto_tunnel: wg0        # what the dispatcher brings up off Home Wi-Fi
+
+# --- GNOME ---
+screen_lock_idle_seconds: 300
+
+# --- Wazuh ---
+wazuh_agent_groups: "default,pcs"    # group "pcs" must exist on the manager first
+
+# --- Extra masked user units (Bluetooth file transfer) ---
+machine_masked_user_units:
+  - obex.service
+  - gnome-remote-desktop.service

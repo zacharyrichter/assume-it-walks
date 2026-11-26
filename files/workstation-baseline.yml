@@ -1,0 +1,431 @@
+---
+# Fedora workstation security baseline (laptop). Fedora-native: built from what Fedora and its
+# RPMs ship, NOT a port of cis-baseline.yml (Debian). Pieces reused from cis-baseline are noted.
+# Runs locally on the laptop (mgmt-services does not reach the USER VLAN):
+#   ansible-playbook workstation-baseline.yml -K --check --diff
+#   ansible-playbook workstation-baseline.yml -K
+# The Wazuh agent itself is installed by workstation-deploy.yml, not here.
+# Audit rules are locked (audit_immutable: true, -e 2): after changing them, rerun and reboot.
+
+- name: Fedora workstation baseline
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    audit_immutable: true             # locked; rule changes need a reboot
+    audit_backlog_limit: 8192
+    login_banner: "Authorized access only. Activity on this system is monitored and logged."
+    audit_sample_rules:                 # copied from /usr/share/audit-rules (audit-rules RPM)
+      - 10-base-config.rules
+      - 11-loginuid.rules
+      - 22-ignore-chrony.rules
+      - 30-ospp-v42.rules
+      - 30-ospp-v42-1-create-failed.rules
+      - 30-ospp-v42-2-modify-failed.rules
+      - 30-ospp-v42-3-access-failed.rules
+      - 30-ospp-v42-4-delete-failed.rules
+      - 30-ospp-v42-5-perm-change-failed.rules
+      - 30-ospp-v42-6-owner-change-failed.rules
+      - 32-power-abuse.rules
+      - 43-module-load.rules
+    authselect_features: [with-faillock, with-pwhistory, without-nullok]
+    faillock_deny: 5
+    faillock_unlock_time: 900
+    # vfat is deliberately absent (EFI partition). hfs/hfsplus block Mac-formatted drives.
+    blacklisted_modules: [cramfs, jffs2, hfs, hfsplus, squashfs, udf, dccp, sctp, rds, tipc]
+
+  tasks:
+    - name: Fedora only
+      assert:
+        that: ansible_facts['distribution'] == 'Fedora'
+        fail_msg: "workstation-baseline.yml is Fedora-specific"
+
+    # ------------------------------------------------------------------
+    # No inbound services
+    # ------------------------------------------------------------------
+    - name: Remove openssh-server (no inbound SSH; openssh-clients stays for bastion/VPS)
+      ansible.builtin.dnf5:
+        name: openssh-server
+        state: absent
+      tags: services
+
+    - name: Stop and mask rpcbind (no NFS) [from cis-baseline]
+      systemd_service:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+        masked: true
+      loop: [rpcbind.socket, rpcbind.service]
+      tags: services
+
+    - name: Remove rsyslog (duplicates the journal; Wazuh reads journald)
+      ansible.builtin.dnf5:
+        name: rsyslog
+        state: absent
+      tags: services
+
+    # ------------------------------------------------------------------
+    # cron permissions (cronie is installed) [from cis-baseline, unchanged]
+    # ------------------------------------------------------------------
+    - name: Restrict /etc/crontab
+      file:
+        path: /etc/crontab
+        owner: root
+        group: root
+        mode: "0600"
+      tags: cron
+
+    - name: Restrict cron directories
+      file:
+        path: "/etc/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      loop: [cron.hourly, cron.daily, cron.weekly, cron.monthly, cron.d]
+      tags: cron
+
+    - name: Allow only root to use cron and at
+      copy:
+        dest: "/etc/{{ item }}"
+        content: "root\n"
+        owner: root
+        group: root
+        mode: "0600"
+      loop: [cron.allow, at.allow]
+      tags: cron
+
+    - name: Remove cron/at deny files (allow lists take over)
+      file:
+        path: "/etc/{{ item }}"
+        state: absent
+      loop: [cron.deny, at.deny]
+      tags: cron
+
+    # ------------------------------------------------------------------
+    # su restricted to an empty group [from cis-baseline; Fedora's pam.d/su has the same layout]
+    # authselect does not manage /etc/pam.d/su, so editing it is safe.
+    # ------------------------------------------------------------------
+    - name: Create empty sugroup
+      group:
+        name: sugroup
+        state: present
+      tags: su
+
+    - name: Require sugroup membership for su (root still passes via pam_rootok)
+      lineinfile:
+        path: /etc/pam.d/su
+        line: "auth       required   pam_wheel.so use_uid group=sugroup"
+        insertafter: '^auth\s+sufficient\s+pam_rootok\.so'
+      tags: su
+
+    # ------------------------------------------------------------------
+    # PAM via authselect (Fedora's replacement for pam-auth-update profiles)
+    # Config file contents carried over from cis-baseline.
+    # ------------------------------------------------------------------
+    - name: faillock settings (self-clearing 15 min lockout)
+      copy:
+        dest: /etc/security/faillock.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by workstation-baseline.yml
+          deny = {{ faillock_deny }}
+          unlock_time = {{ faillock_unlock_time }}
+          even_deny_root
+          root_unlock_time = 60
+          audit
+      tags: pam
+
+    - name: pwquality settings (apply on next password change only; LUKS passphrase unaffected)
+      copy:
+        dest: /etc/security/pwquality.conf.d/50-workstation.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by workstation-baseline.yml
+          minlen = 14
+          difok = 2
+          maxrepeat = 3
+          maxsequence = 3
+          dictcheck = 1
+          enforcing = 1
+          enforce_for_root
+      tags: pam
+
+    - name: pwhistory settings (read by authselect's with-pwhistory)
+      copy:
+        dest: /etc/security/pwhistory.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by workstation-baseline.yml
+          remember = 24
+          enforce_for_root
+      tags: pam
+
+    - name: Ensure opasswd exists with tight permissions
+      file:
+        path: /etc/security/opasswd
+        state: touch
+        owner: root
+        group: root
+        mode: "0600"
+        modification_time: preserve
+        access_time: preserve
+      tags: pam
+
+    - name: Read authselect state
+      command: authselect current
+      register: authselect_current
+      changed_when: false
+      check_mode: false
+      tags: pam
+
+    - name: Enable authselect features (faillock, pwhistory, no nullok)
+      command: authselect enable-feature {{ item }}
+      loop: "{{ authselect_features }}"
+      when: item not in authselect_current.stdout
+      tags: pam
+
+    # ------------------------------------------------------------------
+    # Banners. /etc/issue and /etc/issue.net are symlinks into /usr/lib (package-owned),
+    # so the console banner is an /etc/issue.d drop-in (agetty reads *.issue there).
+    # issue.net is unused now that sshd is gone. GDM reads system-db:gdm -> /etc/dconf/db/gdm.d.
+    # ------------------------------------------------------------------
+    - name: Console login banner (issue.d drop-in)
+      copy:
+        dest: /etc/issue.d/50-warning.issue
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ login_banner }}\n\n"
+      tags: banners
+
+    - name: GDM login screen banner
+      copy:
+        dest: /etc/dconf/db/gdm.d/01-banner-message
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by workstation-baseline.yml
+          [org/gnome/login-screen]
+          banner-message-enable=true
+          banner-message-text='{{ login_banner }}'
+      register: gdm_banner
+      tags: banners
+
+    - name: Rebuild dconf databases
+      command: dconf update
+      when: gdm_banner is changed
+      tags: banners
+
+    # ------------------------------------------------------------------
+    # Network sysctls. IPv6 is disabled on the kernel cmdline, so no ipv6 keys here.
+    # rp_filter is loose (2): strict breaks the WireGuard full tunnel.
+    # ------------------------------------------------------------------
+    - name: Network hardening sysctls
+      copy:
+        dest: /etc/sysctl.d/60-workstation-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by workstation-baseline.yml
+          net.ipv4.conf.all.rp_filter = 2
+          net.ipv4.conf.default.rp_filter = 2
+          net.ipv4.conf.all.send_redirects = 0
+          net.ipv4.conf.default.send_redirects = 0
+          net.ipv4.conf.all.accept_redirects = 0
+          net.ipv4.conf.default.accept_redirects = 0
+          net.ipv4.conf.all.secure_redirects = 0
+          net.ipv4.conf.default.secure_redirects = 0
+          net.ipv4.conf.all.accept_source_route = 0
+          net.ipv4.conf.default.accept_source_route = 0
+          net.ipv4.conf.all.log_martians = 1
+          net.ipv4.conf.default.log_martians = 1
+          net.ipv4.icmp_echo_ignore_broadcasts = 1
+          net.ipv4.icmp_ignore_bogus_error_responses = 1
+          net.ipv4.tcp_syncookies = 1
+      register: sysctl_file
+      tags: sysctl
+
+    - name: Apply sysctls
+      command: sysctl -p /etc/sysctl.d/60-workstation-hardening.conf
+      when: sysctl_file is changed
+      tags: sysctl
+
+    # ------------------------------------------------------------------
+    # Unused filesystem and protocol modules
+    # ------------------------------------------------------------------
+    - name: Block unused kernel modules
+      copy:
+        dest: /etc/modprobe.d/60-workstation-blacklist.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by workstation-baseline.yml
+          {% for m in blacklisted_modules %}
+          install {{ m }} /bin/false
+          blacklist {{ m }}
+          {% endfor %}
+      tags: modules
+
+    # ------------------------------------------------------------------
+    # Audit: Fedora sample rules + local additions. auditd.conf left as shipped
+    # (ROTATE, 8 MB x 5). Keys get a ws- prefix; Wazuh local_rules 100130-100136 match them.
+    # ------------------------------------------------------------------
+    - name: Remove Fedora's no-audit rules file (-a task,never)
+      file:
+        path: /etc/audit/rules.d/audit.rules
+        state: absent
+      register: audit_noaudit
+      tags: auditd
+
+    # Keys get a ws- prefix so the Wazuh rules for them match workstations only
+    # (Debian fleet hosts use some of the same key names). lookup reads the local file,
+    # which works because this playbook runs with connection: local.
+    - name: Install selected Fedora sample rules from the audit-rules package (keys prefixed ws-)
+      copy:
+        content: "{{ lookup('file', '/usr/share/audit-rules/' ~ item) | regex_replace('key=', 'key=ws-') }}\n"
+        dest: "/etc/audit/rules.d/{{ item }}"
+        owner: root
+        group: root
+        mode: "0600"
+      loop: "{{ audit_sample_rules }}"
+      register: audit_samples
+      tags: auditd
+
+    - name: Local audit rules (gaps the Fedora samples don't cover)
+      copy:
+        dest: /etc/audit/rules.d/50-local.rules
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          ## Managed by workstation-baseline.yml - additions to the Fedora sample rules
+          ## time (22-ignore-chrony drops chronyd's routine adjtimex calls)
+          -a always,exit -F arch=b64 -S adjtimex,settimeofday -F key=ws-time-change
+          -a always,exit -F arch=b32 -S adjtimex,settimeofday -F key=ws-time-change
+          -a always,exit -F arch=b64 -S clock_settime -F a0=0x0 -F key=ws-time-change
+          -a always,exit -F arch=b32 -S clock_settime -F a0=0x0 -F key=ws-time-change
+          -w /etc/localtime -p wa -k ws-time-change
+          ## host identity and network config (NetworkManager holds the wg profiles)
+          -a always,exit -F arch=b64 -S sethostname,setdomainname -F key=ws-system-locale
+          -a always,exit -F arch=b32 -S sethostname,setdomainname -F key=ws-system-locale
+          -w /etc/hostname -p wa -k ws-system-locale
+          -w /etc/hosts -p wa -k ws-system-locale
+          -w /etc/issue.d/ -p wa -k ws-system-locale
+          -w /etc/NetworkManager/ -p wa -k ws-network-config
+          ## auth stack
+          -w /etc/pam.d/ -p wa -k ws-identity
+          -w /etc/authselect/ -p wa -k ws-identity
+          -w /etc/nsswitch.conf -p wa -k ws-identity
+          -w /etc/security/opasswd -p wa -k ws-identity
+          ## logins (Fedora uses lastlog2)
+          -w /var/lib/lastlog/ -p wa -k ws-logins
+          -w /var/run/faillock/ -p wa -k ws-logins
+          ## running as another user (setuid execs: sudo, pkexec, etc.)
+          -a always,exit -F arch=b64 -C euid!=uid -F auid!=unset -S execve -k ws-user_emulation
+          -a always,exit -F arch=b32 -C euid!=uid -F auid!=unset -S execve -k ws-user_emulation
+          ## (no mount syscall rule: Flatpak's bwrap made it 3,700 events/few days;
+          ##  OSPP already logs mount/umount execs and mount_setattr)
+          ## module tools (load/unload syscalls are in 43-module-load)
+          -a always,exit -F path=/usr/bin/kmod -F perm=x -F auid>=1000 -F auid!=unset -k ws-kernel_modules
+          ## installers (replaces 44-installers, which points at dnf-3; dnf/yum are symlinks to dnf5)
+          -a always,exit -F path=/usr/bin/dnf5 -F perm=x -F key=ws-software-installer
+          -a always,exit -F path=/usr/bin/rpm -F perm=x -F key=ws-software-installer
+          -a always,exit -F path=/usr/bin/flatpak -F perm=x -F key=ws-software-installer
+      register: audit_local
+      tags: auditd
+
+    # Desktop components whose sandbox setup floods the log (reviewed).
+    # 20- sorts before the 30-/50- rules, so these never-rules win.
+    - name: Exclude desktop sandbox noise at the source
+      copy:
+        dest: /etc/audit/rules.d/20-local-exclude.rules
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          ## Managed by workstation-baseline.yml - desktop plumbing, excluded from syscall auditing
+          -a never,exit -F exe=/usr/lib/systemd/systemd-executor
+          -a never,exit -F exe=/usr/libexec/localsearch-3
+          -a never,exit -F exe=/usr/libexec/localsearch-extractor-3
+          -a never,exit -F exe=/usr/libexec/xdg-desktop-portal
+          -a never,exit -F exe=/usr/libexec/xdg-document-portal
+          -a never,exit -F exe=/usr/bin/wireplumber
+          -a never,exit -F exe=/usr/libexec/gvfsd-fuse
+      register: audit_exclude
+      tags: auditd
+
+    - name: Immutable audit config (only once audit_immutable is true)
+      copy:
+        dest: /etc/audit/rules.d/99-finalize.rules
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          ## Managed by workstation-baseline.yml - rule changes require a reboot while this is set
+          -e 2
+      register: audit_final_on
+      when: audit_immutable | bool
+      tags: auditd
+
+    - name: No finalize file while in the watch period
+      file:
+        path: /etc/audit/rules.d/99-finalize.rules
+        state: absent
+      register: audit_final_off
+      when: not (audit_immutable | bool)
+      tags: auditd
+
+    - name: Work out whether audit rules changed
+      set_fact:
+        audit_changed: >-
+          {{ audit_noaudit is changed or audit_samples is changed or audit_local is changed or audit_exclude is changed
+             or audit_final_on is changed or audit_final_off is changed }}
+      tags: auditd
+
+    - name: Check whether audit rules are already locked [from cis-baseline]
+      command: auditctl -s
+      register: audit_status
+      changed_when: false
+      check_mode: false
+      when: audit_changed | bool
+      tags: auditd
+
+    - name: Load audit rules (only possible while not locked; fails loudly on a bad rule)
+      command: augenrules --load
+      when:
+        - audit_changed | bool
+        - "'enabled 2' not in (audit_status.stdout | default(''))"
+      tags: auditd
+
+    - name: Warn that a reboot is needed to load changed audit rules
+      debug:
+        msg: "Audit rules are locked (enabled 2); the changed rules load at next reboot."
+      when:
+        - audit_changed | bool
+        - "'enabled 2' in (audit_status.stdout | default(''))"
+      tags: auditd
+
+    # --- audit from early boot; same grubby mechanism workstation-deploy.yml uses for ipv6.disable ---
+    - name: Read default kernel args
+      command: grubby --info=DEFAULT
+      register: grubby_info
+      changed_when: false
+      check_mode: false
+      tags: auditgrub
+
+    - name: Add audit=1 and audit_backlog_limit to every installed and future kernel (reboot to apply)
+      command: grubby --update-kernel=ALL --args="audit=1 audit_backlog_limit={{ audit_backlog_limit }}"
+      when: "('audit_backlog_limit=' ~ audit_backlog_limit) not in grubby_info.stdout"
+      tags: auditgrub
