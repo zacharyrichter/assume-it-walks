@@ -588,6 +588,9 @@
         line: "{{ item.key }}={{ item.value }}"
       loop:
         - { key: ImplicitPolicyTarget, value: block }
+        # New devices start deauthorized in the kernel (authorized_default=0),
+        # so nothing binds a driver before USBGuard has applied the policy.
+        - { key: AuthorizedDefault, value: none }
         - { key: PresentDevicePolicy, value: apply-policy }
         - { key: InsertedDevicePolicy, value: apply-policy }
       register: usbguard_daemon_conf
@@ -1238,6 +1241,22 @@
       when:
         - feature_usbguard | default(false) | bool
         - verify_usbguard.stdout_lines[0] != 'active' or (verify_usbguard.stdout_lines[1] | int) == 0
+      tags: [verify]
+
+    - name: VERIFY | USB buses start new devices deauthorized
+      ansible.builtin.shell: cat /sys/bus/usb/devices/usb*/authorized_default
+      register: verify_usb_authdefault
+      changed_when: false
+      failed_when: false
+      when: feature_usbguard | default(false) | bool
+      tags: [verify]
+
+    - name: VERIFY | A USB bus authorizes new devices by default
+      ansible.builtin.set_fact:
+        verify_failures: "{{ verify_failures + ['USB authorized_default is not 0 on every bus (found: ' ~ (verify_usb_authdefault.stdout_lines | join(' ')) ~ ') - a new device could bind a driver before USBGuard decides'] }}"
+      when:
+        - feature_usbguard | default(false) | bool
+        - verify_usb_authdefault.stdout_lines | length == 0 or (verify_usb_authdefault.stdout_lines | reject('equalto', '0') | list | length > 0)
       tags: [verify]
 
     # --- Network ---
