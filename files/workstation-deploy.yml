@@ -236,12 +236,20 @@
         state: directory
         mode: "0755"
 
+    # get_url still contacts the server when the file exists (it sends an
+    # If-Modified-Since request), so a re-run would fail whenever the
+    # download host is unreachable. Check for the file first instead.
+    - name: Check whether this SeaDrive version is already downloaded
+      ansible.builtin.stat:
+        path: "{{ seadrive_install_dir }}/SeaDrive-x86_64-{{ seadrive_version }}.AppImage"
+      register: seadrive_appimage_check
+
     - name: Download SeaDrive AppImage
       ansible.builtin.get_url:
         url: "{{ seadrive_appimage_url }}"
         dest: "{{ seadrive_install_dir }}/SeaDrive-x86_64-{{ seadrive_version }}.AppImage"
         mode: "0755"
-        force: false
+      when: not seadrive_appimage_check.stat.exists
 
     - name: Symlink current SeaDrive AppImage to a stable path
       ansible.builtin.file:
